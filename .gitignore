@@ -1,0 +1,14 @@
+assets/
+
+bin/
+
+build/
+
+buildProj.bat
+
+VulkanEngine Gennemgang.docx
+
+compile_commands.json
+
+tmp
+.aider*
