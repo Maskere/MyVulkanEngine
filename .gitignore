@@ -4,6 +4,12 @@ bin/
 
 build/
 
+build_fbx/
+
+build_nopch/
+
+.cache/
+
 buildProj.bat
 
 VulkanEngine Gennemgang.docx

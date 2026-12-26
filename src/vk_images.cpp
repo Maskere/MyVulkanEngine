@@ -1,7 +1,6 @@
 // #include <vk_images.h>
 //
 #include "vk_images.h"
-#include "../third_party/SDL/src/video/khronos/vulkan/vulkan_core.h"
 #include <vk_initializers.h>
 #include <windows.h>
 

@@ -1,5 +1,4 @@
 ﻿#include "vk_initializers.h"
-#include "../third_party/SDL/src/video/khronos/vulkan/vulkan_core.h"
 #include <cstdint>
 
 VkCommandPoolCreateInfo vkinit::command_pool_create_info(uint32_t queueFamilyIndex, VkCommandPoolCreateFlags flags /*=0*/){

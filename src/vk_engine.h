@@ -1,16 +1,22 @@
 #pragma once
 
-#include "../third_party/SDL/src/video/khronos/vulkan/vulkan_core.h"
+#include <vulkan/vulkan.h>
 #include <cstdint>
 // #include <deque>
 #include <functional>
+#include <filesystem>
 #include <vector>
 #include <array>
 #include <vk_types.h>
 #include <vk_descriptors.h>
 // #include <entt/entt.hpp>
 #include <scene.h>
+#include <collision_color_debug_listener.h>
+#include <script_system.h>
 #include <components.h>
+#include <gui.h>
+#include <camera.h>
+#include <model_importer.h>
 
 enum class DestroyType : uint8_t {
     Image,
@@ -96,6 +102,7 @@ struct FrameData {
 struct SceneVertex{
     glm::vec3 pos;
     glm::vec3 nrm;
+    glm::vec2 uv{0.0f};
 };
 
 struct SceneUniforms {
@@ -103,18 +110,30 @@ struct SceneUniforms {
     glm::mat4 view;
     glm::mat4 proj;
     glm::vec3 cameraPos;
+    float time = 0.0f;
+};
+
+struct GridUniforms {
+    float gridScale = 1.0f;
+    float subdivisions = 10.0f;
+    float padding[2]{};
+    glm::vec4 majorColor { 0.35f, 0.4f, 0.5f, 0.35f };
+    glm::vec4 minorColor { 0.25f, 0.3f, 0.4f, 0.2f };
 };
 
 constexpr unsigned int FRAME_OVERLAP = 2;
 
 class VulkanEngine {
 public:
+    VulkanEngine() : _scriptSystem(_sceneManager) {}
+
     bool _isInitialized {false};
     int _frameNumber {0};
     bool stop_rendering {false};
 
-    float _yaw = 0.0f;
-    float _pitch = -0.3f;
+    bool _sceneViewportHovered = false;
+    bool _cameraOrbitDragging = false;
+    bool _cameraPanDragging = false;
 
     VkExtent2D _windowExtent { 1920, 1080 };
     DeletionQueue _mainDeletionQueue;
@@ -142,7 +161,10 @@ public:
     VkBuffer get_uniform_buffer() const {return _uniformBuffer;}
     VkPipelineLayout get_scene_pipeline_layout() const {return _scenePipelineLayout;}
 
-    EntityId spawn_cube(glm::vec3 pos);
+    EntityId spawn_cube(glm::vec3 pos, bool isStaticCollider = false);
+    bool import_model(const std::filesystem::path& path, glm::vec3 position,
+                      glm::vec3 scale, std::string& outError);
+    ScriptSystem& script_system() { return _scriptSystem; }
 // void VulkanEngine::draw_imgui(VkCommandBuffer cmd, uint32_t idx){
     void run();
 
@@ -167,12 +189,14 @@ public:
     DescriptorAllocator _sceneDescriptorAllocator;
 
     VkDescriptorSet _drawImageDescriptors;
+    VkDescriptorSet _sceneTextureDescriptor = VK_NULL_HANDLE;
     VkDescriptorSet _sceneDescriptorSet;
     VkDescriptorSetLayout _sceneDescriptorLayout;
     VkDescriptorSetLayout _drawImageDescriptorLayout;
 
     VkPipeline _gradientPipeline;
     VkPipeline _scenePipeline;
+    VkPipeline _gridPipeline;
     VkPipelineLayout _scenePipelineLayout;
     VkPipelineLayout _gradientPipelineLayout;
 
@@ -183,17 +207,19 @@ public:
     VkBuffer _vertexBuffer;
     VkBuffer _indexBuffer;
     VkBuffer _uniformBuffer;
+    VkBuffer _gridUniformBuffer;
     VmaAllocation _vertexBufferAlloc;
     VmaAllocation _indexBufferAlloc;
     VmaAllocation _uniformBufferAlloc;
+    VmaAllocation _gridUniformBufferAlloc;
     uint32_t _indexCount { 0 };
 
     VkRenderPass _imguiRenderPass {VK_NULL_HANDLE};
 
     glm::mat4 _view { 1.0f };
     glm::mat4 _proj { 1.0f };
-    glm::vec3 _cameraPos { 0.0f, 2.0f, -5.0f };
-    float _dt = 1.0f / 60.0f;
+float _dt = 1.0f / 60.0f;
+    float _elapsedTime = 0.0f;
 
     void immidiate_submit(std::function<void(VkCommandBuffer cmd)>&& function);
     void init_scene();
@@ -201,10 +227,16 @@ public:
 private:
     // entt::registry _reg;
     Scene scene;
+    Camera _editorCamera;
+    Camera* _activeCamera = &_editorCamera;
     std::vector<VkSemaphore> _imageRenderSemaphores;
     SceneManager _sceneManager;
+    ScriptSystem _scriptSystem;
+    CollisionColorDebugListener _collisionColorListener;
     std::array<EntityId, 4> _initialEntityHandles{};
     EntityId _selectedEntity{};
+    ImGuiWorker _imguiWorker;
+    bool _animateScene = true;
     uint32_t _cubeMesh;
     uint32_t _cubeMat;
 
@@ -218,6 +250,7 @@ private:
     void init_imgui();
 
     void handle_input(float dt);
+    void pick_entity_at(glm::vec2 viewportUv);
     void create_swapchain(uint32_t width, uint32_t height);
     void destroy_swapchain();
     void destroy_scene();

@@ -1,6 +1,5 @@
 #pragma once
 
-#include "../third_party/SDL/src/video/khronos/vulkan/vulkan_core.h"
 #include <vulkan/vulkan.h>
 
 namespace vkutil{

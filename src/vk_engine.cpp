@@ -4,6 +4,7 @@
 #include "glm/ext/matrix_transform.hpp"
 #include "glm/geometric.hpp"
 #include "systems.h"
+#include "player_controller.h"
 #include "vk_pipelines.h"
 #include <filesystem>
 #include <string>
@@ -12,6 +13,7 @@
 
 #include <chrono>
 #include <iostream>
+#include <limits>
 
 #include <windows.h>
 #include "vk_engine.h"
@@ -19,9 +21,9 @@
 #include "fmt/core.h"
 #include "vk_images.h"
 #include "SDL_video.h"
-#include "../third_party/SDL/src/video/khronos/vulkan/vulkan_core.h"
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/matrix_inverse.hpp>
 
 #include <SDL.h>
 #include <SDL_vulkan.h>
@@ -82,7 +84,7 @@ const uint32_t CUBE_INDICES[] = {
     16,17,18,16,18,19,// right
     20,21,22,20,22,23 // left
 };
-constexpr bool bUseValidationLayers = true;
+constexpr bool bUseValidationLayers = false;
 
 VulkanEngine* loadedEngine = nullptr;
 
@@ -98,7 +100,7 @@ void VulkanEngine::init(){
     SDL_WindowFlags window_flags = (SDL_WindowFlags)(SDL_WINDOW_VULKAN);
 
     _window = SDL_CreateWindow(
-        "3D viewerr",
+        "3D viewer",
         SDL_WINDOWPOS_UNDEFINED,
         SDL_WINDOWPOS_UNDEFINED,
         _windowExtent.width,
@@ -121,7 +123,12 @@ void VulkanEngine::init(){
     init_imgui();
 
     _sceneManager.init(&scene);
+    _collisionColorListener.bind(&_sceneManager);
+    _scriptSystem.set_collision_observer(&_collisionColorListener);
+    _sceneManager.set_collision_event_listener(&_scriptSystem);
+    _sceneManager.set_stay_events_enabled(true);
     init_scene();
+    _scriptSystem.attach(_initialEntityHandles[0], std::make_unique<PlayerController>());
 
     _isInitialized = true;
 }
@@ -228,6 +235,7 @@ void VulkanEngine::init_swapchain(){
     drawImageUsages |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     drawImageUsages |= VK_IMAGE_USAGE_STORAGE_BIT;
     drawImageUsages |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    drawImageUsages |= VK_IMAGE_USAGE_SAMPLED_BIT;
 
     VkImageCreateInfo rimg_info = vkinit::image_create_info(_drawImage.imageFormat,drawImageUsages, drawImageExtent);
 
@@ -352,21 +360,15 @@ void VulkanEngine::draw() {
     VK_CHECK(vkBeginCommandBuffer(cmd, &cmdBeginInfo));
 
     draw_scene(cmd);
-
-    // ── copy to swapchain ──
-    // vkutil::transition_image(cmd, _drawImage.image,
-    //                          VK_IMAGE_LAYOUT_GENERAL,
-    //                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-    //                          VK_IMAGE_ASPECT_COLOR_BIT);
-    vkutil::transition_image(cmd, _swapchainImages[swapchainImageIndex],
-                             VK_IMAGE_LAYOUT_UNDEFINED,
-                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    vkutil::transition_image(cmd, _drawImage.image,
+                             VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
                              VK_IMAGE_ASPECT_COLOR_BIT);
 
-    vkutil::copy_image_to_image(cmd, _drawImage.image,
-                                _swapchainImages[swapchainImageIndex], _drawExtent, _swapchainExtent);
+    // The scene is presented inside the ImGui Scene panel; clear the swapchain
+    // before drawing the editor UI instead of copying the scene across the window.
     vkutil::transition_image(cmd, _swapchainImages[swapchainImageIndex],
-                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                             VK_IMAGE_LAYOUT_UNDEFINED,
+                             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                              VK_IMAGE_ASPECT_COLOR_BIT);
     draw_imgui(cmd, swapchainImageIndex);
 
@@ -497,6 +499,11 @@ void VulkanEngine::run(){
             if(e.type == SDL_QUIT)
                 bQuit = true;
 
+            if (e.type == SDL_DROPFILE) {
+                _imguiWorker.queue_dropped_file(e.drop.file ? e.drop.file : "");
+                SDL_free(e.drop.file);
+            }
+
             if(e.type == SDL_WINDOWEVENT){
                 if(e.window.event == SDL_WINDOWEVENT_MINIMIZED){
                     stop_rendering = true;
@@ -519,13 +526,29 @@ void VulkanEngine::run(){
                     }
                 }
             }
-            // if(e.type == SDL_MOUSEMOTION){
-            //     float sens = 0.003f;
-            //     _yaw += e.motion.xrel * sens;
-            //     _pitch += e.motion.yrel * sens;
-            //     _pitch = glm::clamp(_pitch, -1.55f, 1.55f);
-            // }
-
+            if (e.type == SDL_MOUSEBUTTONDOWN && _sceneViewportHovered) {
+                if (e.button.button == SDL_BUTTON_RIGHT) _cameraOrbitDragging = true;
+                if (e.button.button == SDL_BUTTON_MIDDLE) _cameraPanDragging = true;
+            }
+            if (e.type == SDL_MOUSEBUTTONUP) {
+                if (e.button.button == SDL_BUTTON_RIGHT) _cameraOrbitDragging = false;
+                if (e.button.button == SDL_BUTTON_MIDDLE) _cameraPanDragging = false;
+            }
+            if (e.type == SDL_MOUSEMOTION && (_cameraOrbitDragging || _cameraPanDragging)) {
+                if (_cameraOrbitDragging) {
+                    _activeCamera->orbit(static_cast<float>(e.motion.xrel), static_cast<float>(e.motion.yrel));
+                }
+                if (_cameraPanDragging) {
+                    _activeCamera->pan_pixels(static_cast<float>(e.motion.xrel),
+                                              static_cast<float>(e.motion.yrel),
+                                              _drawImage.imageExtent.height);
+                }
+            }
+            if (e.type == SDL_MOUSEWHEEL && _sceneViewportHovered) {
+                float wheel = static_cast<float>(e.wheel.y);
+                if (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) wheel = -wheel;
+                _activeCamera->zoom(wheel);
+            }
             ImGui_ImplSDL2_ProcessEvent(&e);
         }
 
@@ -535,63 +558,53 @@ void VulkanEngine::run(){
         }
 
         handle_input(_dt);
+        const Uint8* keys = SDL_GetKeyboardState(nullptr);
+        ScriptInput scriptInput;
+        scriptInput.moveX = static_cast<float>(keys[SDL_SCANCODE_RIGHT]) -
+                            static_cast<float>(keys[SDL_SCANCODE_LEFT]);
+        scriptInput.moveZ = static_cast<float>(keys[SDL_SCANCODE_DOWN]) -
+                            static_cast<float>(keys[SDL_SCANCODE_UP]);
+        scriptInput.sprint = keys[SDL_SCANCODE_LSHIFT] != 0 || keys[SDL_SCANCODE_RSHIFT] != 0;
+        if (ImGui::GetIO().WantCaptureKeyboard) scriptInput = {};
+        _scriptSystem.update(scriptInput, _dt);
+        if (_animateScene) _sceneManager.update_matrices(_dt);
+        _sceneManager.detect_collisions();
+        _sceneManager.apply_deferred_commands();
 
         ImGui_ImplVulkan_NewFrame();
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
 
-        const Scene* currentScene = _sceneManager.raw();
         if (!_sceneManager.is_alive(_selectedEntity)) _selectedEntity = {};
-
-        ImGui::Begin("Scene");
-        ImGui::Text("Objects: %u / %u", currentScene->count, MAX_ENTITIES);
-        ImGui::Text("Meshes: %u / %u", currentScene->meshCount, MAX_MESHES);
-        ImGui::Text("Materials: %u / %u", currentScene->matCount, MAX_MATERIALS);
-        ImGui::Text("Frame rate: %.1f FPS (%.2f ms)", ImGui::GetIO().Framerate, _dt * 1000.0f);
-        ImGui::Text("Render size: %u x %u", _drawImage.imageExtent.width, _drawImage.imageExtent.height);
-        ImGui::Text("Camera: %.2f, %.2f, %.2f", _cameraPos.x, _cameraPos.y, _cameraPos.z);
-        ImGui::Separator();
-
-        glm::vec3 cameraForward = glm::normalize(glm::vec3(
-            glm::sin(_yaw) * glm::cos(_pitch),
-            glm::sin(_pitch),
-            glm::cos(_yaw) * glm::cos(_pitch)));
-        if (ImGui::Button("Add cube")) {
-            _selectedEntity = spawn_cube(_cameraPos + cameraForward * 5.0f);
-        }
-
-        ImGui::BeginChild("Object list", ImVec2(0.0f, 150.0f), true);
-        for (uint32_t denseIndex = 0; denseIndex < currentScene->count; ++denseIndex) {
-            const EntityId id = _sceneManager.entity_at_dense(denseIndex);
-            ImGui::PushID(static_cast<int>(id.index));
-            ImGui::PushID(static_cast<int>(id.generation));
-            const bool selected = id.index == _selectedEntity.index &&
-                                  id.generation == _selectedEntity.generation;
-            if (ImGui::Selectable("Object", selected)) _selectedEntity = id;
-            ImGui::SameLine();
-            ImGui::Text("ID %u / generation %u", id.index, id.generation);
-            ImGui::PopID();
-            ImGui::PopID();
-        }
-        ImGui::EndChild();
-
-        EntityTransform selectedTransform;
-        if (_sceneManager.get_transform(_selectedEntity, selectedTransform)) {
-            ImGui::Text("Selected ID: %u / generation %u",
-                        _selectedEntity.index, _selectedEntity.generation);
-            ImGui::Text("Position: %.2f, %.2f, %.2f",
-                        selectedTransform.position.x, selectedTransform.position.y, selectedTransform.position.z);
-            ImGui::Text("Scale: %.2f, %.2f, %.2f",
-                        selectedTransform.scale.x, selectedTransform.scale.y, selectedTransform.scale.z);
-            ImGui::Text("Rotation (quaternion): %.2f, %.2f, %.2f, %.2f",
-                        selectedTransform.rotation.x, selectedTransform.rotation.y,
-                        selectedTransform.rotation.z, selectedTransform.rotation.w);
-            if (ImGui::Button("Delete selected")) {
-                _sceneManager.despawn(_selectedEntity);
-                _selectedEntity = {};
-            }
-        }
-        ImGui::End();
+        const glm::vec3 cameraForward = _activeCamera->forward();
+        bool mouseOverGuiWindow = false;
+        bool sceneViewportClicked = false;
+        glm::vec2 sceneViewportClick(0.0f);
+        GuiContext guiContext{
+            _sceneManager,
+            _selectedEntity,
+            mouseOverGuiWindow,
+            _imguiWorker.history(),
+            _activeCamera->position(),
+            cameraForward,
+            VkExtent2D{_drawImage.imageExtent.width, _drawImage.imageExtent.height},
+            _sceneManager.collision_stats(),
+            _sceneTextureDescriptor,
+            sceneViewportClicked,
+            sceneViewportClick,
+            _sceneViewportHovered,
+            _dt,
+            _animateScene,
+            [this](glm::vec3 position) { return spawn_cube(position, false); },
+            [this](EntityId entity) { _collisionColorListener.arm_despawn_on_next_enter(entity); },
+            [this](const std::string& path, glm::vec3 position, glm::vec3 scale, std::string& error) {
+                return import_model(std::filesystem::path(path), position, scale, error);
+            },
+            ASSETS_PATH,
+            _imguiWorker.dropped_files()
+        };
+        _imguiWorker.render(guiContext);
+        if (sceneViewportClicked) pick_entity_at(sceneViewportClick);
         ImGui::Render();
 
         // draw_background(cmd);
@@ -720,7 +733,7 @@ void VulkanEngine::init_imgui(){
     VkAttachmentDescription color{};
     color.format         = _swapchainImageFormat;
     color.samples        = VK_SAMPLE_COUNT_1_BIT;
-    color.loadOp         = VK_ATTACHMENT_LOAD_OP_LOAD;
+    color.loadOp         = VK_ATTACHMENT_LOAD_OP_CLEAR;
     color.storeOp        = VK_ATTACHMENT_STORE_OP_STORE;
     color.stencilLoadOp  = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     color.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -761,6 +774,8 @@ void VulkanEngine::init_imgui(){
 
     // ── ImGui init (render-pass mode — no UseDynamicRendering) ──
     ImGui::CreateContext();
+    ImGuiIO& imguiIo = ImGui::GetIO();
+    imguiIo.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     ImGui_ImplSDL2_InitForVulkan(_window);
 
     ImGui_ImplVulkan_InitInfo ii{};
@@ -771,16 +786,15 @@ void VulkanEngine::init_imgui(){
     ii.DescriptorPool = imguiPool;
     ii.MinImageCount  = 2;
     ii.ImageCount     = 2;
-    ii.RenderPass     = _imguiRenderPass;          // ← this instead of PipelineRenderingCreateInfo
-    ii.MSAASamples    = VK_SAMPLE_COUNT_1_BIT;
+    ii.PipelineInfoMain.RenderPass = _imguiRenderPass;
+    ii.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
 
     if (!ImGui_ImplVulkan_Init(&ii))
         fmt::print(stderr, "FATAL: ImGui_ImplVulkan_Init failed\n");
 
-    ImGui_ImplVulkan_CreateFontsTexture();
     _mainDeletionQueue.push(DestroyType::DescriptorPool, (uint64_t)imguiPool);
+    _sceneTextureDescriptor = ImGui_ImplVulkan_AddTexture(_drawImage.imageView, VK_IMAGE_LAYOUT_GENERAL);
     ImGui::StyleColorsLight();
-    ImGui_ImplVulkan_DestroyFontsTexture();
     // ImGui_ImplVulkan_DestroyFontUploadObjects();
 }
 
@@ -806,15 +820,133 @@ void VulkanEngine::draw_imgui(VkCommandBuffer cmd, uint32_t idx){
     rpbi.renderPass = _imguiRenderPass;
     rpbi.framebuffer = _imguiFramebuffers[idx];
     rpbi.renderArea  = {{0,0}, _swapchainExtent};
+    VkClearValue clearValue{};
+    clearValue.color = {{0.035f, 0.035f, 0.045f, 1.0f}};
+    rpbi.clearValueCount = 1;
+    rpbi.pClearValues = &clearValue;
 
     vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
     ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
     vkCmdEndRenderPass(cmd);
 }
 
-EntityId VulkanEngine::spawn_cube(glm::vec3 pos) {
-    return _sceneManager.spawn(pos, glm::quat(1.0f, 0.0f, 0.0f, 0.0f),
-                               glm::vec3(1.0f), _cubeMesh, _cubeMat);
+EntityId VulkanEngine::spawn_cube(glm::vec3 pos, bool isStaticCollider) {
+    const EntityId entity = _sceneManager.spawn(pos, glm::quat(1.0f, 0.0f, 0.0f, 0.0f),
+                                                glm::vec3(1.0f), _cubeMesh, _cubeMat);
+    if (entity) _sceneManager.add_aabb_collider(entity, glm::vec3(0.5f), glm::vec3(0.0f), isStaticCollider);
+    return entity;
+}
+
+bool VulkanEngine::import_model(const std::filesystem::path& path, glm::vec3 position,
+                                glm::vec3 scale, std::string& outError) {
+    ImportedModel model;
+    if (!import_model_file(path, model, outError)) return false;
+    const Scene* current = _sceneManager.raw();
+    if (!current || current->meshCount + model.primitives.size() > MAX_MESHES ||
+        current->matCount + model.materials.size() > MAX_MATERIALS ||
+        current->count + model.primitives.size() > MAX_ENTITIES) {
+        const uint32_t availableMeshes = current && current->meshCount < MAX_MESHES
+            ? MAX_MESHES - current->meshCount : 0;
+        const uint32_t availableMaterials = current && current->matCount < MAX_MATERIALS
+            ? MAX_MATERIALS - current->matCount : 0;
+        const uint32_t availableEntities = current && current->count < MAX_ENTITIES
+            ? MAX_ENTITIES - current->count : 0;
+        outError = std::format(
+            "Cannot import this model: it needs {} meshes, {} materials, and {} objects. "
+            "Available scene capacity: {} meshes, {} materials, and {} objects.",
+            model.primitives.size(), model.materials.size(), model.primitives.size(),
+            availableMeshes, availableMaterials, availableEntities);
+        return false;
+    }
+    std::vector<uint32_t> materialIndices;
+    for (const ImportedMaterial& material : model.materials) {
+        const auto& c = material.baseColor;
+        materialIndices.push_back(_sceneManager.add_material(Material{
+            _scenePipeline, _sceneDescriptorSet, glm::vec4(c[0], c[1], c[2], c[3])
+        }));
+    }
+    glm::vec3 modelBoundsMin(std::numeric_limits<float>::max());
+    glm::vec3 modelBoundsMax(std::numeric_limits<float>::lowest());
+    bool hasBounds = false;
+    for (const ImportedPrimitive& primitive : model.primitives) {
+        std::vector<SceneVertex> vertices;
+        vertices.reserve(primitive.vertices.size());
+        glm::vec3 boundsMin(std::numeric_limits<float>::max());
+        glm::vec3 boundsMax(std::numeric_limits<float>::lowest());
+        for (const ImportedVertex& vertex : primitive.vertices)
+        {
+            vertices.push_back({vertex.position, vertex.normal, vertex.texCoord});
+            boundsMin = glm::min(boundsMin, vertex.position);
+            boundsMax = glm::max(boundsMax, vertex.position);
+            const glm::vec3 worldPosition = position + vertex.position * scale;
+            modelBoundsMin = glm::min(modelBoundsMin, worldPosition);
+            modelBoundsMax = glm::max(modelBoundsMax, worldPosition);
+            hasBounds = true;
+        }
+        VkBuffer vb = VK_NULL_HANDLE, ib = VK_NULL_HANDLE;
+        VmaAllocation va = VK_NULL_HANDLE, ia = VK_NULL_HANDLE;
+        auto upload = [&](VkDeviceSize size, VkBufferUsageFlags usage, const void* src,
+                          VkBuffer& buffer, VmaAllocation& allocation) {
+            VkBufferCreateInfo info{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            info.size = size;
+            info.usage = usage;
+            VmaAllocationCreateInfo allocInfo{};
+            allocInfo.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+            VK_CHECK(vmaCreateBuffer(_allocator, &info, &allocInfo, &buffer, &allocation, nullptr));
+            void* mapped = nullptr;
+            VK_CHECK(vmaMapMemory(_allocator, allocation, &mapped));
+            std::memcpy(mapped, src, static_cast<size_t>(size));
+            vmaUnmapMemory(_allocator, allocation);
+            _mainDeletionQueue.push(DestroyType::Buffer, (uint64_t)buffer, (uint64_t)allocation);
+        };
+        upload(vertices.size() * sizeof(SceneVertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+               vertices.data(), vb, va);
+        upload(primitive.indices.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+               primitive.indices.data(), ib, ia);
+        const auto meshIndex = _sceneManager.add_mesh(Mesh{
+            vb, ib, static_cast<uint32_t>(primitive.indices.size()), VK_INDEX_TYPE_UINT32
+        });
+        const auto materialIndex = materialIndices.at(primitive.materialIndex);
+        const EntityId entity = _sceneManager.spawn(
+            position, glm::quat(1, 0, 0, 0), scale, meshIndex, materialIndex);
+        if (!entity) {
+            outError = "Could not add an imported primitive to the scene.";
+            return false;
+        }
+        _selectedEntity = entity;
+        const glm::vec3 localCenter = (boundsMin + boundsMax) * 0.5f;
+        const glm::vec3 localHalfExtents = glm::max((boundsMax - boundsMin) * 0.5f, glm::vec3(0.01f));
+        if (!_sceneManager.add_aabb_collider(entity, localHalfExtents, localCenter)) {
+            outError = "Imported primitive was added, but its selection collider could not be created.";
+            return false;
+        }
+    }
+    //Focus camera on imported model if model has bounds
+    // if (hasBounds) {
+    //     const glm::vec3 center = (modelBoundsMin + modelBoundsMax) * 0.5f;
+    //     const float radius = glm::length(modelBoundsMax - modelBoundsMin) * 0.5f;
+    //     _activeCamera->focus(center, radius);
+    // }
+    return true;
+}
+
+void VulkanEngine::pick_entity_at(glm::vec2 viewportUv) {
+    const float ndcX = glm::clamp(viewportUv.x, 0.0f, 1.0f) * 2.0f - 1.0f;
+    const float ndcY = glm::clamp(viewportUv.y, 0.0f, 1.0f) * 2.0f - 1.0f;
+    const VkExtent2D extent{_drawImage.imageExtent.width, _drawImage.imageExtent.height};
+    const glm::mat4 view = _activeCamera->view_matrix();
+    const glm::mat4 inverseViewProjection = glm::inverse(_activeCamera->projection_matrix(extent) * view);
+    glm::vec4 nearPoint = inverseViewProjection * glm::vec4(ndcX, ndcY, 0.0f, 1.0f);
+    glm::vec4 farPoint = inverseViewProjection * glm::vec4(ndcX, ndcY, 1.0f, 1.0f);
+    if (std::abs(nearPoint.w) < 1.0e-8f || std::abs(farPoint.w) < 1.0e-8f) return;
+    nearPoint /= nearPoint.w;
+    farPoint /= farPoint.w;
+    RayQuery ray;
+    ray.origin = glm::vec3(nearPoint);
+    ray.direction = glm::normalize(glm::vec3(farPoint - nearPoint));
+    ray.maxDistance = glm::length(glm::vec3(farPoint - nearPoint));
+    RayHit hit;
+    _selectedEntity = _sceneManager.raycast(ray, hit) ? hit.entity : EntityId{};
 }
 void VulkanEngine::init_scene() {
     uint32_t w = _drawImage.imageExtent.width;
@@ -907,23 +1039,38 @@ void VulkanEngine::init_scene() {
         _mainDeletionQueue.push(DestroyType::Buffer, (uint64_t)_uniformBuffer, (uint64_t)_uniformBufferAlloc);
     }
 
+    {
+        VkBufferCreateInfo ubi{};
+        ubi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        ubi.size = sizeof(GridUniforms);
+        ubi.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+
+        VmaAllocationCreateInfo aci{};
+        aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+        VK_CHECK(vmaCreateBuffer(_allocator, &ubi, &aci, &_gridUniformBuffer, &_gridUniformBufferAlloc, nullptr));
+
+        GridUniforms gridUniforms{};
+        void* data = nullptr;
+        VK_CHECK(vmaMapMemory(_allocator, _gridUniformBufferAlloc, &data));
+        std::memcpy(data, &gridUniforms, sizeof(gridUniforms));
+        vmaUnmapMemory(_allocator, _gridUniformBufferAlloc);
+        _mainDeletionQueue.push(DestroyType::Buffer, (uint64_t)_gridUniformBuffer, (uint64_t)_gridUniformBufferAlloc);
+    }
+
     _cubeMesh = _sceneManager.add_mesh(Mesh{
         _vertexBuffer, _indexBuffer, _indexCount, VK_INDEX_TYPE_UINT32
-    });
-
-    _cubeMat = _sceneManager.add_material(Material{
-        _scenePipeline, _sceneDescriptorSet
     });
 
     // ── descriptor set ───────────────────────────────────
     {
         std::vector<DescriptorAllocator::PoolSizeRatio> poolSizes{
-            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 }
+            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 }
         };
         _sceneDescriptorAllocator.init_pool(_device, 4, poolSizes);
 
         DescriptorLayoutBuilder builder;
         builder.add_binding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+        builder.add_binding(1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
         // _sceneDescriptorLayout = builder.build(_device, VK_SHADER_STAGE_VERTEX_BIT);
         _sceneDescriptorLayout = builder.build(_device, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
 
@@ -940,6 +1087,16 @@ void VulkanEngine::init_scene() {
         write.pBufferInfo = &bufInfo;
         vkUpdateDescriptorSets(_device, 1, &write, 0, nullptr);
 
+        VkDescriptorBufferInfo gridBufInfo{ _gridUniformBuffer, 0, sizeof(GridUniforms) };
+        VkWriteDescriptorSet gridWrite{};
+        gridWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        gridWrite.dstSet = _sceneDescriptorSet;
+        gridWrite.dstBinding = 1;
+        gridWrite.descriptorCount = 1;
+        gridWrite.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        gridWrite.pBufferInfo = &gridBufInfo;
+        vkUpdateDescriptorSets(_device, 1, &gridWrite, 0, nullptr);
+
         _mainDeletionQueue.push(DestroyType::DescriptorPool,   (uint64_t)_sceneDescriptorAllocator.pool);
         _mainDeletionQueue.push(DestroyType::DescriptorSetLayout, (uint64_t)_sceneDescriptorLayout);
     }
@@ -947,9 +1104,9 @@ void VulkanEngine::init_scene() {
     // ── pipeline ─────────────────────────────────────────
     {
         VkPushConstantRange pc{};
-        pc.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+        pc.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
         pc.offset = 0;
-        pc.size = sizeof(glm::mat4);
+        pc.size = sizeof(glm::mat4) + sizeof(glm::vec4) * 2;
 
         VkPipelineLayoutCreateInfo plci{};
         plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -975,6 +1132,7 @@ void VulkanEngine::init_scene() {
         fs.module = fragMod;
         fs.pName = "main";
 
+
         VkPipelineVertexInputStateCreateInfo vi{};
         vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
         vi.vertexBindingDescriptionCount = 1;
@@ -985,7 +1143,12 @@ void VulkanEngine::init_scene() {
             { 0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(SceneVertex, pos) },
             { 1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(SceneVertex, nrm) },
         };
-        vi.pVertexAttributeDescriptions = attrDescs;
+        static const VkVertexInputAttributeDescription fullAttrDescs[3] = {
+            attrDescs[0], attrDescs[1],
+            { 2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(SceneVertex, uv) },
+        };
+        vi.vertexAttributeDescriptionCount = 3;
+        vi.pVertexAttributeDescriptions = fullAttrDescs;
 
         VkPipelineInputAssemblyStateCreateInfo ia{};
         ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
@@ -1063,18 +1226,67 @@ void VulkanEngine::init_scene() {
         VK_CHECK(vkCreateGraphicsPipelines(
             _device, VK_NULL_HANDLE, 1, &gpci, nullptr, &_scenePipeline));
 
+        // The grid is a camera-centered plane rendered before meshes. Its fragment
+        // shader supplies alpha, so enable blending and keep depth writes disabled.
+        VkShaderModule gridVertMod, gridFragMod;
+        if (!vkutil::load_shader_module("shaders/gridShader.vert.spv", _device, &gridVertMod)) { abort(); }
+        if (!vkutil::load_shader_module("shaders/gridShader.frag.spv", _device, &gridFragMod)) { abort(); }
+
+        VkPipelineShaderStageCreateInfo gridStages[2]{};
+        gridStages[0] = vs;
+        gridStages[0].module = gridVertMod;
+        gridStages[1] = fs;
+        gridStages[1].module = gridFragMod;
+
+        VkPipelineVertexInputStateCreateInfo gridVi{};
+        gridVi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        VkPipelineDepthStencilStateCreateInfo gridDs = ds;
+        gridDs.depthWriteEnable = VK_FALSE;
+        VkPipelineColorBlendAttachmentState gridCb = cb;
+        gridCb.blendEnable = VK_TRUE;
+        gridCb.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        gridCb.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        gridCb.colorBlendOp = VK_BLEND_OP_ADD;
+        gridCb.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        gridCb.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        gridCb.alphaBlendOp = VK_BLEND_OP_ADD;
+        VkPipelineColorBlendStateCreateInfo gridCbs = cbs;
+        gridCbs.pAttachments = &gridCb;
+        VkPipelineRasterizationStateCreateInfo gridRs = rs;
+        gridRs.cullMode = VK_CULL_MODE_NONE;
+
+        VkGraphicsPipelineCreateInfo gridGpci = gpci;
+        gridGpci.pStages = gridStages;
+        gridGpci.pVertexInputState = &gridVi;
+        gridGpci.pRasterizationState = &gridRs;
+        gridGpci.pDepthStencilState = &gridDs;
+        gridGpci.pColorBlendState = &gridCbs;
+        VK_CHECK(vkCreateGraphicsPipelines(_device, VK_NULL_HANDLE, 1, &gridGpci, nullptr, &_gridPipeline));
+        vkDestroyShaderModule(_device, gridVertMod, nullptr);
+        vkDestroyShaderModule(_device, gridFragMod, nullptr);
+
         vkDestroyShaderModule(_device, vertMod, nullptr);
         vkDestroyShaderModule(_device, fragMod, nullptr);
 
         _mainDeletionQueue.push(DestroyType::PipelineLayout, (uint64_t)_scenePipelineLayout);
         _mainDeletionQueue.push(DestroyType::Pipeline,       (uint64_t)_scenePipeline);
+        _mainDeletionQueue.push(DestroyType::Pipeline,       (uint64_t)_gridPipeline);
     }
 
-    // Retain stable handles even when their packed component slots move.
-    _initialEntityHandles[0] = spawn_cube({0.0f,0.0f,0.0f});
-    _initialEntityHandles[1] = spawn_cube({2.0f,0.0f,0.0f});
-    _initialEntityHandles[2] = spawn_cube({-2.0f,1.0f,0.0f});
-    _initialEntityHandles[3] = spawn_cube({1.0f,2.0f,-3.0f});
+    // Materials refer to Vulkan objects, so create them after the pipeline and
+    // descriptor set have both been initialized.
+    _cubeMat = _sceneManager.add_material(Material{
+        _scenePipeline, _sceneDescriptorSet
+    });
+
+    // Mixed collision test: leave one slot for a movable probe in the static grid.
+    spawn_cube(glm::vec3(0.0f,0.0f,0.0f),false);
+    // for (int x = 0; x < 63; ++x) {
+    //     for (int z = 0; z < 64; ++z) {
+    //         spawn_cube({static_cast<float>(x), 0.0f, static_cast<float>(z)}, true);
+    //     }
+    // }
+    _initialEntityHandles[0] = spawn_cube({-2.0f, 0.0f, 0.0f}, false);
     _selectedEntity = _initialEntityHandles[0];
     immidiate_submit([&](VkCommandBuffer cmd) {
         vkutil::transition_image(cmd,_sceneDepthImage.image,
@@ -1093,27 +1305,13 @@ void VulkanEngine::draw_scene(VkCommandBuffer cmd) {
     VkViewport viewport{ 0, 0, (float)_drawExtent.width, (float)_drawExtent.height, 0.0f, 1.0f };
     VkRect2D   scissor  { { 0, 0 }, { _drawExtent.width, _drawExtent.height } };
 
-    glm::vec3 fwd = glm::normalize(glm::vec3(
-        glm::sin(_yaw) * glm::cos(_pitch),
-        glm::sin(_pitch),
-        glm::cos(_yaw) * glm::cos(_pitch)
-    ));
     // ── ★ write valid matrices into the uniform buffer ★ ──
     SceneUniforms u{};
-    // u.view      = glm::lookAt(_cameraPos, {0.0f,0.0f,0.0f}, {0.0f,1.0f,0.0f});
-    u.view      = glm::lookAt(_cameraPos, _cameraPos + fwd, {0.0f,1.0f,0.0f});
-    u.proj      = glm::perspective(
-        glm::radians(60.0f),
-        (float)_drawExtent.width / (float)_drawExtent.height,
-        0.1f, 100.0f);
-    // camera projection fix: correctly renders meshes (to avoid rendering faces inside out)
-    u.proj *= glm::mat4(
-        1.0f, 0.0f, 0.0f, 0.0f,
-        0.0f, -1.0f, 0.0f, 0.0f,
-        0.0f, 0.0f, 0.5f, 0.0f,
-        0.0f, 0.0f, 0.5f, 1.0f
-    );
-    u.cameraPos = _cameraPos;
+    _elapsedTime += _dt;
+        u.view      = _activeCamera->view_matrix();
+    u.proj      = _activeCamera->projection_matrix(_drawExtent);
+    u.cameraPos = _activeCamera->position();
+    u.time = _elapsedTime;
 
     vkCmdUpdateBuffer(cmd, _uniformBuffer, 0, sizeof(u), &u);
     VkBufferMemoryBarrier2 uniformBarrier{};
@@ -1176,11 +1374,11 @@ void VulkanEngine::draw_scene(VkCommandBuffer cmd) {
 
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
-    vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS, _scenePipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,_scenePipelineLayout, 0,1,
-                            &_sceneDescriptorSet,0, nullptr);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _gridPipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _scenePipelineLayout, 0, 1,
+                            &_sceneDescriptorSet, 0, nullptr);
+    vkCmdDraw(cmd, 6, 1, 0, 0);
 
-    _sceneManager.update_matrices(_dt);
     _sceneManager.render(cmd, _scenePipelineLayout);
 
     vkCmdEndRendering(cmd);
@@ -1193,26 +1391,24 @@ void VulkanEngine::destroy_scene() {
     // For now it's a no-op; cleanup() handles it.
 }
 
-void VulkanEngine::handle_input(float dt){
+void VulkanEngine::handle_input(float dt) {
+    if (!_sceneViewportHovered || ImGui::GetIO().WantCaptureKeyboard) return;
+
     const Uint8* keys = SDL_GetKeyboardState(nullptr);
+    const glm::vec3 forward = _activeCamera->forward();
+    glm::vec3 flatForward(forward.x, 0.0f, forward.z);
+    if (glm::dot(flatForward, flatForward) > 1.0e-6f) flatForward = glm::normalize(flatForward);
+    const glm::vec3 right = glm::normalize(glm::cross(glm::vec3(0.0f, -1.0f, 0.0f), flatForward));
 
-    float speed = 5.0f * dt;
-    if(keys[SDL_SCANCODE_LSHIFT]){
-        speed *= 2.0f;
-    }
-
-    glm::vec3 forward = glm::normalize(
-        glm::vec3(
-            glm::sin(_yaw) * glm::cos(_pitch),
-            glm::sin(_pitch),
-            glm::cos(_yaw) * glm::cos(_pitch))
-    );
-    glm::vec3 right = glm::normalize(glm::cross(forward, glm::vec3(0.0f,1.0f,0.0f)));
-
-    if(keys[SDL_SCANCODE_W]) _cameraPos += forward * speed;
-    if(keys[SDL_SCANCODE_S]) _cameraPos -= forward * speed;
-    if(keys[SDL_SCANCODE_D]) _cameraPos += right * speed;
-    if(keys[SDL_SCANCODE_A]) _cameraPos -= right * speed;
-
-    // _view = glm::lookAt(_cameraPos, _cameraPos + forward, glm::vec3(0.0f,1.0f,0.0f));
+    float speed = 4.0f * dt;
+    if (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT]) speed *= 3.0f;
+    glm::vec3 movement(0.0f);
+    if (keys[SDL_SCANCODE_W]) movement += flatForward;
+    if (keys[SDL_SCANCODE_S]) movement -= flatForward;
+    if (keys[SDL_SCANCODE_D]) movement += right;
+    if (keys[SDL_SCANCODE_A]) movement -= right;
+    if (keys[SDL_SCANCODE_E]) movement += WorldUp;
+    if (keys[SDL_SCANCODE_Q]) movement -= WorldUp;
+    if (glm::dot(movement, movement) > 0.0f)
+        _activeCamera->move_target(glm::normalize(movement) * speed);
 }

@@ -35,7 +35,7 @@ target_include_directories(entt INTERFACE entt/src)
 
 add_library(imgui STATIC)
 
-target_include_directories(imgui PUBLIC imgui)
+target_include_directories(imgui PUBLIC imgui/backends imgui)
 
 target_sources(imgui PRIVATE 
   imgui/imgui.h
@@ -45,8 +45,8 @@ target_sources(imgui PRIVATE
   imgui/imgui_draw.cpp
   imgui/imgui_widgets.cpp
   imgui/imgui_tables.cpp
-  imgui/imgui_impl_vulkan.cpp
-  imgui/imgui_impl_sdl2.cpp
+  imgui/backends/imgui_impl_vulkan.cpp
+  imgui/backends/imgui_impl_sdl2.cpp
 )
 
 target_link_libraries(imgui PUBLIC Vulkan::Vulkan SDL2::SDL2)
